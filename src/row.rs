@@ -143,7 +143,12 @@ impl Row {
         let end = if direction == SearchDirection::Forward {
             self.len
         } else {
-            at
+            let extra_len = query.len().saturating_sub(1);
+            if at.saturating_add(extra_len) > self.len {
+                self.len
+            } else {
+                at.saturating_add(extra_len)
+            }
         };
         #[allow(clippy::integer_arithmetic)]
         let substring: String = self.string[..]
