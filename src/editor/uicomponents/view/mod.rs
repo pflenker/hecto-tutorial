@@ -27,6 +27,8 @@ pub struct View {
     text_location: Location,
     scroll_offset: Position,
     search_info: Option<SearchInfo>,
+    selected_range: Option<SelectRange>,
+    revert_buffer: Vec<RevertCommand>
 }
 
 impl View {
@@ -43,6 +45,11 @@ impl View {
 
     pub const fn is_file_loaded(&self) -> bool {
         self.buffer.is_file_loaded()
+    }
+
+    pub fn dismiss_select(&mut self) {
+        self.selected_range = None;
+        self.set_needs_redraw(true);
     }
 
     // region: search
@@ -142,12 +149,35 @@ impl View {
     // endregion
 
     // region: command handling
-    pub fn handle_edit_command(&mut self, command: Edit) {
+    pub fn handle_select_command(&mut self, command: Move) {
+        let start;
+        if let Some(selected_range) = self.selected_range {
+            start = selected_range.0;
+        }else {
+            start = self.text_location;
+        }
+        self.handle_move_command(command);
+        let end = self.text_location;
+
+        self.selected_range = Some((start, end));
+        self.set_needs_redraw(true);
+    }
+
+    pub fn handle_edit_command(&mut self, command: Edit, skip_revert_buffer: bool) {
+        if command != Edit::Revert && 
+            self.revert_buffer.len() > 100
+        {
+                self.revert_buffer.remove(0);
+        }
+
         match command {
-            Edit::Insert(character) => self.insert_char(character),
-            Edit::Delete => self.delete(),
-            Edit::DeleteBackward => self.delete_backward(),
-            Edit::InsertNewline => self.insert_newline(),
+            Edit::Insert(character) => self.insert_char(character, skip_revert_buffer),
+            Edit::Delete => self.delete(skip_revert_buffer),
+            Edit::DeleteBackward => self.delete_backward(skip_revert_buffer),
+            Edit::InsertNewline => self.insert_newline(skip_revert_buffer),
+            Edit::InsertText(text) => self.insert_text(text, 
+                skip_revert_buffer),
+            Edit::Revert => self.revert()
         }
     }
     pub fn handle_move_command(&mut self, command: Move) {
@@ -169,32 +199,109 @@ impl View {
 
     // endregion
     // region: Text editing
-    fn insert_newline(&mut self) {
+    fn insert_newline(&mut self, skip_revert_buffer: bool) {
         self.buffer.insert_newline(self.text_location);
+
+        if !skip_revert_buffer {
+            let revert_command = (self.text_location, Edit::Delete);
+            self.revert_buffer.push(revert_command);
+        }
+
         self.handle_move_command(Move::Right);
         self.set_needs_redraw(true);
     }
-    fn delete_backward(&mut self) {
+
+    fn delete_backward(&mut self, skip_revert_buffer: bool) {
         if self.text_location.line_idx != 0 || self.text_location.grapheme_idx != 0 {
             self.handle_move_command(Move::Left);
-            self.delete();
+            self.delete(skip_revert_buffer);
         }
     }
-    fn delete(&mut self) {
-        self.buffer.delete(self.text_location);
+
+    fn delete(&mut self, skip_revert_buffer: bool) {
+        if let Some(selected_range) = self.selected_range {
+            let (mut start, mut end) = selected_range;
+
+            let was_backward = start.line_idx > end.line_idx 
+            || (start.line_idx == end.line_idx && start.grapheme_idx > end.grapheme_idx);
+
+            if was_backward {
+                std::mem::swap(&mut start, &mut end);
+            }
+
+            if !skip_revert_buffer {
+                let text = self.buffer.get_range_grapheme(selected_range);
+                let revert_command = (start,
+                    Edit::InsertText(text));
+                self.revert_buffer.push(revert_command);
+            }
+            
+            self.buffer.delete_range(selected_range);
+            self.dismiss_select();
+            self.text_location = start;
+        }
+        else {
+            if !skip_revert_buffer {
+                let grapheme = self.buffer.get_a_grapheme(self.text_location);
+                if let Some(grapheme) = grapheme {
+                    let revert_command;
+                    if grapheme == "\n" {
+                        revert_command = (self.text_location, Edit::InsertNewline);
+                    } else if grapheme.len() == 1 {
+                        // Single character grapheme
+                        revert_command = (self.text_location, Edit::Insert(grapheme.chars().next().unwrap()));
+                    } else {
+                        // Multi-character grapheme
+                        revert_command = (self.text_location, Edit::InsertText(grapheme));
+                    }
+                    self.revert_buffer.push(revert_command);
+                }
+            }
+            self.buffer.delete(self.text_location);
+        }
         self.set_needs_redraw(true);
     }
-    fn insert_char(&mut self, character: char) {
+
+    fn insert_char(&mut self, character: char, skip_revert_buffer: bool) {
+        if let Some(_) = self.selected_range{
+            self.delete(false);
+        }
+
         let old_len = self.buffer.grapheme_count(self.text_location.line_idx);
         self.buffer.insert_char(character, self.text_location);
         let new_len = self.buffer.grapheme_count(self.text_location.line_idx);
         let grapheme_delta = new_len.saturating_sub(old_len);
         if grapheme_delta > 0 {
             //move right for an added grapheme (should be the regular case)
+            if !skip_revert_buffer {
+                let revert_command = (self.text_location, Edit::Delete);
+                self.revert_buffer.push(revert_command);
+            }
+
             self.handle_move_command(Move::Right);
         }
         self.set_needs_redraw(true);
     }
+
+    fn insert_text(&mut self, text: String, skip_revert_buffer: bool) {
+        for ch in text.chars() {
+            if ch == '\n'{
+                self.insert_newline(skip_revert_buffer);
+            }else {
+                self.insert_char(ch, skip_revert_buffer);
+            }
+        }
+    }
+    
+    pub fn revert(&mut self) {
+        let revert_command = self.revert_buffer.pop();
+        if let Some(revert_command) = revert_command {
+            self.text_location = revert_command.0;
+            self.handle_edit_command(revert_command.1,
+                true);
+        }
+    }
+
     // endregion
 
     // region: Rendering
@@ -369,6 +476,7 @@ impl UIComponent for View {
             query,
             selected_match,
             self.buffer.get_file_info().get_file_type(),
+            self.selected_range
         );
 
         for current_row in 0..end_y.saturating_add(scroll_top) {
